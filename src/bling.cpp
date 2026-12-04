@@ -10,49 +10,13 @@
 #include <math.h>
 #include <string.h>
 
+#include "config.h"
 #include "logging.h"
 
 // The GFX library's classic 5x7 font data (a private static copy), so the log
 // text can be drawn at 1.5x: a size between GFX's text size 1 (6x8 cell) and
 // size 2 (12x16), which are the only built-in scales.
 #include "glcdfont.c"
-
-// ---- Pins / sizes, all overridable with -D in platformio.ini. The defaults
-// avoid the ESP32-S3 pins used by octal PSRAM (35-37), USB (19/20), the boot
-// button (0), the on-board status LED (48) and the strapping pins.
-#ifndef BLING_NEOPIXEL_PIN
-#define BLING_NEOPIXEL_PIN 15
-#endif
-#ifndef BLING_NEOPIXEL_COUNT
-#define BLING_NEOPIXEL_COUNT 10
-#endif
-#ifndef BLING_NEOPIXEL_BRIGHTNESS
-#define BLING_NEOPIXEL_BRIGHTNESS 40  // 0..255; keep low, 10 pixels at full white draw ~600mA
-#endif
-#ifndef BLING_TFT_SCK
-#define BLING_TFT_SCK 12
-#endif
-#ifndef BLING_TFT_MOSI
-#define BLING_TFT_MOSI 11
-#endif
-#ifndef BLING_TFT_CS
-#define BLING_TFT_CS 10
-#endif
-#ifndef BLING_TFT_DC
-#define BLING_TFT_DC 9
-#endif
-#ifndef BLING_TFT_RST
-#define BLING_TFT_RST 8
-#endif
-#ifndef BLING_TFT_BL
-#define BLING_TFT_BL 7
-#endif
-#ifndef BLING_I2C_SDA
-#define BLING_I2C_SDA 4
-#endif
-#ifndef BLING_I2C_SCL
-#define BLING_I2C_SCL 5
-#endif
 
 static const int kPixelCount = BLING_NEOPIXEL_COUNT > 10 ? 10 : BLING_NEOPIXEL_COUNT;
 static const int kDisplaySize = 240;
