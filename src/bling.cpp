@@ -160,6 +160,7 @@ void blingSetup() {
   digitalWrite(BLING_TFT_BL, HIGH);
   SPI.begin(BLING_TFT_SCK, -1, BLING_TFT_MOSI, BLING_TFT_CS);
   tft.begin(40000000);
+  tft.setRotation(BLING_TFT_ROTATION);
   tft.fillScreen(0x0000);
   canvas = new GFXcanvas16(kDisplaySize, kDisplaySize);
   displayReady = canvas != nullptr && canvas->getBuffer() != nullptr;

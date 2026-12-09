@@ -4,6 +4,7 @@
 #include <DNSServer.h>
 #include <ESPmDNS.h>
 #include <WiFi.h>
+#include <esp_netif.h>
 
 #include "config.h"
 #include "logging.h"
@@ -114,6 +115,30 @@ void wifiRestartMdns() {
   if (WiFi.status() == WL_CONNECTED) startMdns();
 }
 
+// lwIP keeps one global list of DNS servers shared by the station and the
+// fallback AP, so bringing the AP (and its captive-portal DNS) up can leave
+// the station resolving against 0.0.0.0 or the AP's own address -- every
+// hostByName() for the stikka-server then fails. Whenever the station is
+// connected, put a usable resolver back: the router, then Cloudflare.
+static void ensureStationDns() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  const IPAddress current = WiFi.dnsIP(0);
+  if (current != IPAddress(0, 0, 0, 0) && current != AP_IP) return;
+  esp_netif_t* sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+  if (!sta) return;
+  esp_netif_dns_info_t dns = {};
+  dns.ip.type = ESP_IPADDR_TYPE_V4;
+  const IPAddress gw = WiFi.gatewayIP();
+  dns.ip.u_addr.ip4.addr = static_cast<uint32_t>(gw != IPAddress(0, 0, 0, 0) ? gw : IPAddress(1, 1, 1, 1));
+  esp_netif_set_dns_info(sta, ESP_NETIF_DNS_MAIN, &dns);
+  dns.ip.u_addr.ip4.addr = static_cast<uint32_t>(IPAddress(1, 1, 1, 1));
+  esp_netif_set_dns_info(sta, ESP_NETIF_DNS_BACKUP, &dns);
+  dbgPrint("[wifi] DNS server was ");
+  dbgPrint(current);
+  dbgPrint(", now ");
+  dbgPrintln(WiFi.dnsIP(0), LogLevel::LOG_WARN);
+}
+
 static void ensureFallbackAp() {
   if (apModeActive) return;
   // Explicit, not assumed left over from wifiManagerSetup(): dropToStaOnly()
@@ -126,6 +151,7 @@ static void ensureFallbackAp() {
     apModeActive = true;
     dnsServer.start(DNS_PORT, "*", WiFi.softAPIP());
     dnsServerActive = true;
+    ensureStationDns();
     dbgPrint("[wifi] fallback AP started: ");
     dbgPrint(ssid);
     dbgPrint(" (ip=");
@@ -159,6 +185,7 @@ void wifiDisableFallbackAp() {
   }
   WiFi.softAPdisconnect(true);
   apModeActive = false;
+  ensureStationDns();
   dbgPrintln("[wifi] fallback AP disabled", LogLevel::LOG_INFO);
 }
 
@@ -231,6 +258,10 @@ void printNetworkState(const char* reason) {
     dbgPrintln(WiFi.localIP());
     dbgPrint("Gateway: ");
     dbgPrintln(WiFi.gatewayIP());
+    dbgPrint("DNS: ");
+    dbgPrint(WiFi.dnsIP(0));
+    dbgPrint(", ");
+    dbgPrintln(WiFi.dnsIP(1));
     dbgPrint("RSSI: ");
     dbgPrint(WiFi.RSSI());
     dbgPrintln(" dBm");
@@ -423,6 +454,7 @@ void wifiManagerLoop() {
       // to reconfigure it, so it needs to survive even the quietest setting.
       dbgPrint("[wifi] connected, ip=");
       dbgPrintln(WiFi.localIP(), LogLevel::LOG_ERROR);
+      ensureStationDns();
       startMdns();
       printNetworkState("wifi connected");
     } else {

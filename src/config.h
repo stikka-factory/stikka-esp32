@@ -41,6 +41,9 @@
 #ifndef BLING_TFT_BL
 #define BLING_TFT_BL 21
 #endif
+#ifndef BLING_TFT_ROTATION
+#define BLING_TFT_ROTATION 2  // 0..3 in 90-degree steps; 2 = upside down
+#endif
 #ifndef BLING_I2C_SDA
 #define BLING_I2C_SDA 1
 #endif
