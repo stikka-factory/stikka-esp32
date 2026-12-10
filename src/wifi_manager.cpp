@@ -189,6 +189,47 @@ void wifiDisableFallbackAp() {
   dbgPrintln("[wifi] fallback AP disabled", LogLevel::LOG_INFO);
 }
 
+// Station networks to try, in order: the active one (cfg.wifiSsid) first,
+// then every other saved network. connectWifi() moves to the next one after
+// each failed attempt, so a node that was moved, or whose active network is
+// gone, still finds a saved network that is in range.
+static int wifiCandidateIndex = 0;
+// Per-network attempt time once there's more than one to try: long enough for
+// a scan plus association (NO_AP_FOUND alone takes about 5 s).
+static const unsigned long WIFI_ROTATE_EVERY_MS = 8000;
+
+static int wifiCandidates(const WifiNetwork* out[], int max) {
+  static WifiNetwork active;
+  int n = 0;
+  if (!cfg.wifiSsid.isEmpty() && n < max) {
+    active.ssid = cfg.wifiSsid;
+    active.password = cfg.wifiPassword;
+    out[n++] = &active;
+  }
+  for (int i = 0; i < cfg.savedWifiNetworkCount && n < max; i++) {
+    const WifiNetwork& net = cfg.savedWifiNetworks[i];
+    if (net.ssid.isEmpty() || net.ssid == cfg.wifiSsid) continue;
+    out[n++] = &net;
+  }
+  return n;
+}
+
+// A saved network (not the active one) connected: make it the active one, so
+// the next boot tries it first and the web UI / AT+wifi.list show it.
+static void adoptConnectedNetwork() {
+  const String ssid = WiFi.SSID();
+  wifiCandidateIndex = 0;
+  if (ssid.isEmpty() || ssid == cfg.wifiSsid) return;
+  for (int i = 0; i < cfg.savedWifiNetworkCount; i++) {
+    if (cfg.savedWifiNetworks[i].ssid != ssid) continue;
+    dbgPrintln("[wifi] '" + cfg.wifiSsid + "' not reachable, now using saved network '" + ssid + "'", LogLevel::LOG_WARN);
+    cfg.wifiSsid = ssid;
+    cfg.wifiPassword = cfg.savedWifiNetworks[i].password;
+    saveConfig();
+    return;
+  }
+}
+
 static void connectWifi() {
   // A manual WLAN scan (wifiStartScan(), web UI) and a station connect/
   // retry attempt can't safely share this single radio -- WiFi.begin()
@@ -203,7 +244,9 @@ static void connectWifi() {
 
   const unsigned long now = millis();
 
-  if (cfg.wifiSsid.isEmpty()) {
+  const WifiNetwork* candidates[MAX_SAVED_WIFI_NETWORKS + 1];
+  const int candidateCount = wifiCandidates(candidates, MAX_SAVED_WIFI_NETWORKS + 1);
+  if (candidateCount == 0) {
     ensureFallbackAp();
     return;
   }
@@ -224,21 +267,37 @@ static void connectWifi() {
   }
 
   if (scanHoldUntilMs != 0 && (long)(scanHoldUntilMs - now) > 0) return;
-  if (now - lastWifiAttemptMs < WIFI_RETRY_EVERY_MS) return;
+  // An explicit connect from the web UI sticks to that network.
+  const bool rotate = candidateCount > 1 && !pendingConnectActive;
+  if (now - lastWifiAttemptMs < (rotate ? WIFI_ROTATE_EVERY_MS : WIFI_RETRY_EVERY_MS)) return;
+  const bool firstAttempt = lastWifiAttemptMs == 0;
   lastWifiAttemptMs = now;
 
-  WiFi.begin(cfg.wifiSsid.c_str(), cfg.wifiPassword.c_str());
+  if (!rotate) {
+    wifiCandidateIndex = 0;
+  } else if (!firstAttempt) {
+    wifiCandidateIndex = (wifiCandidateIndex + 1) % candidateCount;
+  }
+  if (wifiCandidateIndex >= candidateCount) wifiCandidateIndex = 0;
+  const WifiNetwork* net = candidates[wifiCandidateIndex];
+  if (rotate) {
+    dbgPrintln("[wifi] trying '" + net->ssid + "' (" + String(wifiCandidateIndex + 1) + "/" + String(candidateCount) + ")",
+               LogLevel::LOG_INFO);
+  }
+  WiFi.begin(net->ssid.c_str(), net->password.c_str());
 }
 
 void wifiRetryNow() {
   wifiDisconnectedSinceMs = 0;
   lastWifiAttemptMs = 0;
+  wifiCandidateIndex = 0;
   scanHoldUntilMs = 0;
 }
 
 void wifiForceDisconnect() {
   WiFi.disconnect(true);
   wifiDisconnectedSinceMs = millis();
+  wifiCandidateIndex = 0;
   // Let connectWifi() call WiFi.begin() on the next loop() instead of waiting
   // out the retry throttle, so "Save and reconnect" reconnects right away.
   lastWifiAttemptMs = 0;
@@ -454,6 +513,7 @@ void wifiManagerLoop() {
       // to reconfigure it, so it needs to survive even the quietest setting.
       dbgPrint("[wifi] connected, ip=");
       dbgPrintln(WiFi.localIP(), LogLevel::LOG_ERROR);
+      if (!pendingConnectActive) adoptConnectedNetwork();
       ensureStationDns();
       startMdns();
       printNetworkState("wifi connected");

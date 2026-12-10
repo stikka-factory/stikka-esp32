@@ -75,11 +75,9 @@ struct AppConfig {
   // Wi-Fi fields on the Save/setup forms) -- up to MAX_SAVED_WIFI_NETWORKS,
   // oldest evicted first once full (see rememberWifiNetwork() below).
   // Independent of wifiSsid/wifiPassword above, which is just whichever
-  // network's credentials are currently active/shown in the form;
-  // connectWifi() (wifi_manager.cpp) only ever retries that one. This list
-  // exists so a previously-used network can be reconnected to from the web
-  // UI without retyping its password -- it is not automatic multi-AP
-  // failover.
+  // network's credentials are currently active/shown in the form.
+  // connectWifi() (wifi_manager.cpp) tries the active network first, then
+  // each of these in turn, and makes whichever connects the active one.
   WifiNetwork savedWifiNetworks[MAX_SAVED_WIFI_NETWORKS];
   int savedWifiNetworkCount = 0;
   // the stikka-server
