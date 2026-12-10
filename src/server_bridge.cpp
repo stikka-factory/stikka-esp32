@@ -68,6 +68,29 @@ static String nodeError;           // empty = none
 static bool scanPending = true;    // send a wifi.scan on first connect, then daily
 static bool scanRunning = false;
 static unsigned long lastScanMs = 0;
+// A failed scan (or one that saw too few networks to locate from) is retried
+// soon instead of waiting out kScanIntervalMs -- otherwise one failure right
+// after boot leaves the printer unlocated for a day.
+static unsigned long scanRetryAtMs = 0;
+static int scanRetriesLeft = 0;
+static const int kScanRetries = 5;
+static const unsigned long kScanRetryMs = 30000;
+// Per-channel dwell for the active scan. The Arduino core gives up on an
+// async scan after 20x this, and while connected the radio keeps hopping
+// back to its home channel, so the default 300 ms (6 s limit) can expire
+// before all 13 channels are done.
+static const uint32_t kScanMsPerChannel = 500;
+
+static void scheduleScanRetry(const char* why) {
+  if (scanRetriesLeft <= 0) {
+    dbgPrintln(String("[server] wifi scan: ") + why + ", next try in 24 h", LogLevel::LOG_WARN);
+    return;
+  }
+  scanRetriesLeft--;
+  scanRetryAtMs = millis() + kScanRetryMs;
+  if (!scanRetryAtMs) scanRetryAtMs = 1;
+  dbgPrintln(String("[server] wifi scan: ") + why + ", retrying in " + String(kScanRetryMs / 1000) + " s", LogLevel::LOG_WARN);
+}
 
 static bool timeConfigured = false;
 
@@ -781,19 +804,29 @@ void bridgeLoop() {
       dbgPrintln("[server] wifi scan found " + String(n) + " network(s), sending " + String(sent) +
                      (n < 2 ? " -- the server needs at least 2 to locate this printer" : ""),
                  n < 2 ? LogLevel::LOG_WARN : LogLevel::LOG_INFO);
-      sendWifiScan(n);
+      if (n > 0) sendWifiScan(n);
       WiFi.scanDelete();
       scanRunning = false;
       lastScanMs = now;
+      if (n < 2) scheduleScanRetry("too few networks");
     } else if (n == WIFI_SCAN_FAILED) {
-      dbgPrintln("[server] wifi scan failed", LogLevel::LOG_WARN);
       scanRunning = false;
+      lastScanMs = now;
+      scheduleScanRetry("scan failed");
     }
-  } else if (locationIsAuto() && (scanPending || now - lastScanMs > kScanIntervalMs) && WiFi.scanComplete() != WIFI_SCAN_RUNNING) {
-    dbgPrintln("[server] scanning Wi-Fi for the server to locate this printer", LogLevel::LOG_INFO);
-    WiFi.scanNetworks(true);
-    scanRunning = true;
+  } else if (locationIsAuto() && WiFi.scanComplete() != WIFI_SCAN_RUNNING &&
+             (scanPending || now - lastScanMs > kScanIntervalMs ||
+              (scanRetryAtMs != 0 && (long)(now - scanRetryAtMs) >= 0))) {
+    if (scanPending || scanRetryAtMs == 0) scanRetriesLeft = kScanRetries;  // a fresh round, not a retry
     scanPending = false;
+    scanRetryAtMs = 0;
+    lastScanMs = now;
+    dbgPrintln("[server] scanning Wi-Fi for the server to locate this printer", LogLevel::LOG_INFO);
+    if (WiFi.scanNetworks(true, false, false, kScanMsPerChannel) == WIFI_SCAN_FAILED) {
+      scheduleScanRetry("could not start a scan");
+    } else {
+      scanRunning = true;
+    }
   }
 }
 
