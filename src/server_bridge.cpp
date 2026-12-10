@@ -720,6 +720,11 @@ void bridgeReconnect() {
   scanPending = true;  // location may just have been switched to "auto"
 }
 
+void bridgeLabelChanged() {
+  statusDirty = true;
+  helloDirty = true;  // the server learns the printer's label from the hello
+}
+
 void bridgeSetup() {
   // Everything happens lazily in the loop once Wi-Fi is up.
 }
