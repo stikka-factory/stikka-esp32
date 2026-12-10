@@ -295,16 +295,21 @@ static void sendFirmwareUpdateStatus(const char* status, const String& message =
   sendDoc(doc, "firmware.update.status");
 }
 
-static void sendWifiScan(int count) {
+// Returns how many access points were sent. Networks whose name ends in
+// "_nomap" are left out: that suffix is how owners opt out of location
+// databases, and the server may submit scans to beaconDB.
+static int sendWifiScan(int count) {
   JsonDocument doc;
   JsonArray aps = doc["aps"].to<JsonArray>();
   for (int i = 0; i < count && (int)aps.size() < 30; i++) {
+    if (WiFi.SSID(i).endsWith("_nomap")) continue;
     JsonObject ap = aps.add<JsonObject>();
     ap["bssid"] = WiFi.BSSIDstr(i);
     ap["rssi"] = WiFi.RSSI(i);
     ap["channel"] = WiFi.channel(i);
   }
   sendDoc(doc, "wifi.scan");
+  return (int)aps.size();
 }
 
 // Maps the phase strings
@@ -800,15 +805,14 @@ void bridgeLoop() {
   if (scanRunning) {
     const int n = WiFi.scanComplete();
     if (n >= 0) {
-      const int sent = n > 30 ? 30 : n;
-      dbgPrintln("[server] wifi scan found " + String(n) + " network(s), sending " + String(sent) +
-                     (n < 2 ? " -- the server needs at least 2 to locate this printer" : ""),
-                 n < 2 ? LogLevel::LOG_WARN : LogLevel::LOG_INFO);
-      if (n > 0) sendWifiScan(n);
+      const int sent = n > 0 ? sendWifiScan(n) : 0;
+      dbgPrintln("[server] wifi scan found " + String(n) + " network(s), sent " + String(sent) +
+                     (sent < 2 ? " -- the server needs at least 2 to locate this printer" : ""),
+                 sent < 2 ? LogLevel::LOG_WARN : LogLevel::LOG_INFO);
       WiFi.scanDelete();
       scanRunning = false;
       lastScanMs = now;
-      if (n < 2) scheduleScanRetry("too few networks");
+      if (sent < 2) scheduleScanRetry("too few networks");
     } else if (n == WIFI_SCAN_FAILED) {
       scanRunning = false;
       lastScanMs = now;
