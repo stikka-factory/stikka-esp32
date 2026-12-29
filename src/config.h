@@ -18,10 +18,10 @@
 #define BLING_NEOPIXEL_PIN 15
 #endif
 #ifndef BLING_NEOPIXEL_COUNT
-#define BLING_NEOPIXEL_COUNT 50
+#define BLING_NEOPIXEL_COUNT 250
 #endif
 #ifndef BLING_NEOPIXEL_BRIGHTNESS
-#define BLING_NEOPIXEL_BRIGHTNESS 60  // 0..255; keep low, 50 pixels at full white draw ~3A at 255
+#define BLING_NEOPIXEL_BRIGHTNESS 60  // 0..255; keep low, 250 pixels at full white draw ~15A at 255
 #endif
 #ifndef BLING_TFT_SCK
 #define BLING_TFT_SCK 42
