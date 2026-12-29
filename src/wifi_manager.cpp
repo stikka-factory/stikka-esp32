@@ -28,7 +28,7 @@ static bool lastApModeState = false;
 static bool pendingConnectActive = false;
 static unsigned long pendingConnectStartedMs = 0;
 
-static const unsigned long WIFI_RETRY_EVERY_MS = 5000;
+static const unsigned long WIFI_RETRY_EVERY_MS = 15000;
 static const unsigned long WIFI_FALLBACK_AP_AFTER_MS = 20000;
 static const unsigned long PENDING_CONNECT_TIMEOUT_MS = 15000;
 static const char* AP_PASSWORD = "stikkaesp32";
@@ -195,8 +195,8 @@ void wifiDisableFallbackAp() {
 // gone, still finds a saved network that is in range.
 static int wifiCandidateIndex = 0;
 // Per-network attempt time once there's more than one to try: long enough for
-// a scan plus association (NO_AP_FOUND alone takes about 5 s).
-static const unsigned long WIFI_ROTATE_EVERY_MS = 8000;
+// an all-channel scan plus association and DHCP on a busy network.
+static const unsigned long WIFI_ROTATE_EVERY_MS = 12000;
 
 static int wifiCandidates(const WifiNetwork* out[], int max) {
   static WifiNetwork active;
@@ -269,7 +269,8 @@ static void connectWifi() {
   if (scanHoldUntilMs != 0 && (long)(scanHoldUntilMs - now) > 0) return;
   // An explicit connect from the web UI sticks to that network.
   const bool rotate = candidateCount > 1 && !pendingConnectActive;
-  if (now - lastWifiAttemptMs < (rotate ? WIFI_ROTATE_EVERY_MS : WIFI_RETRY_EVERY_MS)) return;
+  // 0 means "try right away" (boot, forced reconnect).
+  if (lastWifiAttemptMs != 0 && now - lastWifiAttemptMs < (rotate ? WIFI_ROTATE_EVERY_MS : WIFI_RETRY_EVERY_MS)) return;
   const bool firstAttempt = lastWifiAttemptMs == 0;
   lastWifiAttemptMs = now;
 
@@ -492,6 +493,14 @@ String wifiConnectStatusJson() {
 
 void wifiManagerSetup() {
   WiFi.mode(WIFI_AP_STA);
+  // Modem sleep (the default) makes the radio doze between beacons, which
+  // costs latency and dropped packets on a busy channel. This node is mains
+  // powered, so keep the receiver on.
+  WiFi.setSleep(false);
+  // With several access points sharing an SSID, join the strongest one rather
+  // than the first one that answers.
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
   connectWifi();
 }
 

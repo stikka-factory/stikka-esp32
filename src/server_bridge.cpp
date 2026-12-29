@@ -41,6 +41,10 @@
 static const size_t kMaxPayloadBytes = 8u * 1024u * 1024u;
 static const unsigned long kEnrollRetryMs = 15000;
 static const unsigned long kScanIntervalMs = 24UL * 60UL * 60UL * 1000UL;
+// A scan takes the radio off-channel for several seconds, so a flapping
+// connection must not trigger one on every reconnect.
+static const unsigned long kReconnectScanMinMs = 60UL * 60UL * 1000UL;
+static const int kDownloadAttempts = 3;
 
 static WebSocketsClient ws;
 static bool wsConfigured = false;
@@ -110,15 +114,20 @@ static int jobQueueLen = 0;
 // handled so a job is never printed twice.
 static const int kSeenMax = 16;
 static String seenJobs[kSeenMax];
+// Final job.update of each, empty while the job is still running.
+static String seenStatus[kSeenMax];
+static String seenMessage[kSeenMax];
 static int seenNext = 0;
 
-static bool jobSeen(const String& id) {
+static int seenIndex(const String& id) {
   for (int i = 0; i < kSeenMax; i++)
-    if (seenJobs[i] == id) return true;
-  return false;
+    if (seenJobs[i] == id) return i;
+  return -1;
 }
 static void markJobSeen(const String& id) {
   seenJobs[seenNext] = id;
+  seenStatus[seenNext] = "";
+  seenMessage[seenNext] = "";
   seenNext = (seenNext + 1) % kSeenMax;
 }
 
@@ -280,6 +289,11 @@ static void sendStatus() {
 }
 
 static void sendJobUpdate(const String& jobId, const char* status, const String& message = "") {
+  const int seen = seenIndex(jobId);
+  if (seen >= 0 && (strcmp(status, "done") == 0 || strcmp(status, "failed") == 0)) {
+    seenStatus[seen] = status;
+    seenMessage[seen] = message;
+  }
   JsonDocument doc;
   doc["job_id"] = jobId;
   doc["status"] = status;
@@ -427,31 +441,15 @@ static String toHex(const uint8_t* d, size_t n) {
   return s;
 }
 
-static void processJob(const JobOffer& job) {
-  dbgPrintln("[server] job " + job.id + ": " + job.type + ", " + String((unsigned long)job.size) + " bytes", LogLevel::LOG_INFO);
-  sendJobUpdate(job.id, "accepted");
-
-  // Protocol/payload-type compatibility rules.
-  const bool rasterProto = cfg.printerProtocol == "ql" || cfg.printerProtocol == "seiko";
-  if ((job.type == "zpl" || job.type == "image") && rasterProto)
-    return failJob(job.id, "this printer only accepts pre-rasterized jobs, not " + job.type);
-  if (job.type == "ql_raster" && cfg.printerProtocol != "ql") return failJob(job.id, "this printer does not support ql_raster jobs");
-  if (job.type == "seiko_raster" && cfg.printerProtocol != "seiko") return failJob(job.id, "this printer does not support seiko_raster jobs");
-  if (job.type != "zpl" && job.type != "image" && job.type != "ql_raster" && job.type != "seiko_raster")
-    return failJob(job.id, "unsupported payload_type " + job.type);
-  if (!setupWizardComplete()) return failJob(job.id, "printer is not configured yet");
-  if (job.size == 0 || job.size > kMaxPayloadBytes) return failJob(job.id, "invalid payload size");
-
-  sendJobUpdate(job.id, "downloading");
-  uint8_t* buf = allocPayload(job.size);
-  if (!buf) return failJob(job.id, "esp32 out of memory (" + String((unsigned long)job.size) + " bytes, freeHeap=" + String((unsigned long)ESP.getFreeHeap()) + ")");
-
+// One attempt at fetching the job's bytes into buf (job.size long).
+// `retryable` is set for failures that a flaky link can cause.
+static bool downloadPayload(const JobOffer& job, uint8_t* buf, String& err, bool& retryable) {
   bool tls;
   String host, path;
   uint16_t port;
   if (!parseUrl(job.url, tls, host, port, path)) {
-    free(buf);
-    return failJob(job.id, "invalid payload_url");
+    err = "invalid payload_url";
+    return false;
   }
 
   WiFiClientSecure secure;
@@ -466,15 +464,17 @@ static void processJob(const JobOffer& job) {
     began = http.begin(plain, job.url);
   }
   if (!began) {
-    free(buf);
-    return failJob(job.id, "could not open payload connection");
+    err = "could not open payload connection";
+    retryable = true;
+    return false;
   }
   http.addHeader("Authorization", bearer());
   const int code = http.GET();
   if (code != 200) {
     http.end();
-    free(buf);
-    return failJob(job.id, "download failed: HTTP " + String(code));
+    err = "download failed: HTTP " + String(code);
+    retryable = code < 0 || code >= 500;
+    return false;
   }
 
   WiFiClient* stream = http.getStreamPtr();
@@ -497,12 +497,52 @@ static void processJob(const JobOffer& job) {
   }
   http.end();
   if (got != job.size) {
+    err = "download incomplete (" + String((unsigned long)got) + "/" + String((unsigned long)job.size) + " bytes)";
+    retryable = true;
+    return false;
+  }
+  return true;
+}
+
+static void processJob(const JobOffer& job) {
+  dbgPrintln("[server] job " + job.id + ": " + job.type + ", " + String((unsigned long)job.size) + " bytes", LogLevel::LOG_INFO);
+  sendJobUpdate(job.id, "accepted");
+
+  // Protocol/payload-type compatibility rules.
+  const bool rasterProto = cfg.printerProtocol == "ql" || cfg.printerProtocol == "seiko";
+  if ((job.type == "zpl" || job.type == "image") && rasterProto)
+    return failJob(job.id, "this printer only accepts pre-rasterized jobs, not " + job.type);
+  if (job.type == "ql_raster" && cfg.printerProtocol != "ql") return failJob(job.id, "this printer does not support ql_raster jobs");
+  if (job.type == "seiko_raster" && cfg.printerProtocol != "seiko") return failJob(job.id, "this printer does not support seiko_raster jobs");
+  if (job.type != "zpl" && job.type != "image" && job.type != "ql_raster" && job.type != "seiko_raster")
+    return failJob(job.id, "unsupported payload_type " + job.type);
+  if (!setupWizardComplete()) return failJob(job.id, "printer is not configured yet");
+  if (job.size == 0 || job.size > kMaxPayloadBytes) return failJob(job.id, "invalid payload size");
+
+  sendJobUpdate(job.id, "downloading");
+  uint8_t* buf = allocPayload(job.size);
+  if (!buf) return failJob(job.id, "esp32 out of memory (" + String((unsigned long)job.size) + " bytes, freeHeap=" + String((unsigned long)ESP.getFreeHeap()) + ")");
+
+  String downloadError;
+  bool downloaded = false;
+  for (int attempt = 1; attempt <= kDownloadAttempts; attempt++) {
+    bool retryable = false;
+    downloaded = downloadPayload(job, buf, downloadError, retryable);
+    if (downloaded || !retryable || attempt == kDownloadAttempts) break;
+    dbgPrintln("[server] job " + job.id + ": " + downloadError + ", retrying", LogLevel::LOG_WARN);
+    const unsigned long waitStart = millis();
+    while (millis() - waitStart < 2000UL * attempt) {
+      ws.loop();
+      delay(10);
+    }
+  }
+  if (!downloaded) {
     free(buf);
-    return failJob(job.id, "download incomplete (" + String((unsigned long)got) + "/" + String((unsigned long)job.size) + " bytes)");
+    return failJob(job.id, downloadError);
   }
 
   uint8_t digest[32];
-  mbedtls_sha256(buf, got, digest, 0);
+  mbedtls_sha256(buf, job.size, digest, 0);
   if (!toHex(digest, 32).equalsIgnoreCase(job.sha256)) {
     free(buf);
     return failJob(job.id, "checksum mismatch");
@@ -516,7 +556,7 @@ static void processJob(const JobOffer& job) {
   const int copies = job.copies < 1 ? 1 : job.copies;
   bool ok = true;
   for (int c = 0; c < copies && ok; c++) {
-    ok = targetSend(buf, got, err);
+    ok = targetSend(buf, job.size, err);
     ws.loop();
   }
   free(buf);
@@ -678,8 +718,12 @@ static void onMessage(const char* text, size_t len) {
     o.url = doc["payload_url"] | "";
     o.copies = doc["copies"] | 1;
     if (o.id.isEmpty() || o.url.isEmpty()) return;
-    if (jobSeen(o.id)) {
+    const int seen = seenIndex(o.id);
+    if (seen >= 0) {
+      // Offered again: the server may have missed the result while the link
+      // was down, so report it once more instead of printing twice.
       dbgPrintln("[server] ignoring already handled job " + o.id, LogLevel::LOG_INFO);
+      if (!seenStatus[seen].isEmpty()) sendJobUpdate(o.id, seenStatus[seen].c_str(), String(seenMessage[seen]));
       return;
     }
     for (int i = 0; i < jobQueueLen; i++)
@@ -695,7 +739,7 @@ static void onWsEvent(WStype_t type, uint8_t* payload, size_t length) {
       dbgPrintln("[server] connected", LogLevel::LOG_INFO);
       sendHello();
       sendStatus();
-      scanPending = true;
+      if (millis() - lastScanMs > kReconnectScanMinMs) scanPending = true;
       break;
     case WStype_DISCONNECTED:
       if (wsUp) dbgPrintln("[server] disconnected", LogLevel::LOG_WARN);
@@ -736,6 +780,9 @@ static void startWs() {
   ws.setExtraHeaders(authHeader.c_str());
   ws.onEvent(onWsEvent);
   ws.setReconnectInterval(5000);
+  // Notice a silently dead link: ping every 15 s, drop it after two pongs
+  // are 10 s overdue, and let the reconnect above take over.
+  ws.enableHeartbeat(15000, 10000, 2);
   wsConfigured = true;
   wsConfiguredFor = sig;
 }
